@@ -128,22 +128,15 @@ const debug = (...args: any[]) => {
   let pagesMap: Record<string, any> = {}
 
   let lastAidOrBvid: string | null = null
-  const refreshVideoInfo = async (force: boolean = false) => {
-    if (force) {
-      lastAidOrBvid = null
-    }
-    if (!sidePanel) {
-      const iframe = document.getElementById(IFRAME_ID) as HTMLIFrameElement | undefined
-      if (!iframe) return
-    }
+  let isRefreshingVideoInfo = false
 
+  const getCurrentAidOrBvid = () => {
     // fix: https://github.com/IndieKKY/bilibili-subtitle/issues/5
     // 处理稍后再看的url( https://www.bilibili.com/list/watchlater?bvid=xxx&oid=xxx )
     const pathSearchs: Record<string, string> = {}
     // eslint-disable-next-line no-return-assign
     location.search.slice(1).replace(/([^=&]*)=([^=&]*)/g, (matchs, a, b, c) => pathSearchs[a] = b)
 
-    // bvid
     let aidOrBvid = pathSearchs.bvid // 默认为稍后再看
     if (!aidOrBvid) {
       let path = location.pathname
@@ -153,69 +146,136 @@ const debug = (...args: any[]) => {
       const paths = path.split('/')
       aidOrBvid = paths[paths.length - 1]
     }
+    return aidOrBvid
+  }
 
-    if (aidOrBvid !== lastAidOrBvid) {
-      // console.debug('refreshVideoInfo')
-
-      lastAidOrBvid = aidOrBvid
-      if (aidOrBvid) {
-        // aid,pages
-        let cid: string | undefined
-        /**
-         * [
-    {
-        "type": 2,
-        "from": 0,
-        "to": 152, //单位秒
-        "content": "发现美",
-        "imgUrl": "http://i0.hdslb.com/bfs/vchapter/29168372111_0.jpg",
-        "logoUrl": "",
-        "team_type": "",
-        "team_name": ""
+  const normalizeSubtitleUrl = (url: string) => {
+    if (url.startsWith('//')) {
+      return `https:${url}`
     }
-]
-         */
-        let chapters: any[] = []
-        let subtitles
+    if (url.startsWith('http://')) {
+      return url.replace('http://', 'https://')
+    }
+    return url
+  }
+
+  const fetchSubtitleJson = async (rawUrl: string) => {
+    const url = normalizeSubtitleUrl(rawUrl)
+    const res = await fetch(url)
+    if (!res.ok) {
+      throw new Error(`Subtitle fetch failed with status ${res.status}`)
+    }
+    const data = await res.json()
+    if (!data || !Array.isArray(data.body)) {
+      throw new Error('Invalid subtitle response body')
+    }
+    return data
+  }
+
+  const fetchPlayerWbiV2 = async (targetAid: number, targetCid: number | string) => {
+    const res = await fetch(`https://api.bilibili.com/x/player/wbi/v2?aid=${targetAid}&cid=${targetCid}`, {
+      credentials: 'include',
+    }).then(async r => await r.json())
+    const chapters: any[] = (res?.data?.view_points ?? []).filter((chapter: any) => chapter.type === 2)
+    const subtitles: any[] = (res?.data?.subtitle?.subtitles ?? []).filter((item: any) => item.subtitle_url)
+    return { chapters, subtitles }
+  }
+
+  const fetchFreshSubtitles = async (): Promise<any[]> => {
+    const urlSearchParams = new URLSearchParams(window.location.search)
+    const p = urlSearchParams.get('p') || '1'
+    let curAid = aid
+    let curCid: number | string | undefined = pagesMap[p]?.cid ?? pages[0]?.cid
+
+    if (!curAid || !curCid) {
+      const aidOrBvid = getCurrentAidOrBvid()
+      if (!aidOrBvid) return []
+      if (aidOrBvid.toLowerCase().startsWith('av')) {
+        curAid = parseInt(aidOrBvid.slice(2))
+        const pagelist = await fetch(`https://api.bilibili.com/x/player/pagelist?aid=${curAid}`, { credentials: 'include' }).then(async r => await r.json()).then(r => r.data ?? [])
+        pages = pagelist
+        pagesMap = {}
+        pages.forEach(page => { pagesMap[page.page + ''] = page })
+        aid = curAid
+        curCid = pagesMap[p]?.cid ?? pages[0]?.cid
+      } else {
+        const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${aidOrBvid}`, { credentials: 'include' }).then(async r => await r.json())
+        curAid = viewRes?.data?.aid
+        pages = viewRes?.data?.pages ?? []
+        pagesMap = {}
+        pages.forEach(page => { pagesMap[page.page + ''] = page })
+        aid = curAid
+        curCid = pagesMap[p]?.cid ?? viewRes?.data?.cid
+      }
+    }
+
+    if (!curAid || !curCid) return []
+    const { subtitles } = await fetchPlayerWbiV2(curAid, curCid)
+    return subtitles
+  }
+
+  const refreshVideoInfo = async (force: boolean = false) => {
+    if (!force && document.hidden) return
+    if (isRefreshingVideoInfo) return
+    if (force) {
+      lastAidOrBvid = null
+    }
+    if (!sidePanel) {
+      const iframe = document.getElementById(IFRAME_ID) as HTMLIFrameElement | undefined
+      if (!iframe) return
+    }
+
+    const aidOrBvid = getCurrentAidOrBvid()
+
+    if (aidOrBvid !== lastAidOrBvid && aidOrBvid) {
+      isRefreshingVideoInfo = true
+      try {
+        let cid: number | string | undefined
+        let nextAid: number | null = null
+        let nextCtime: number | null = null
+        let nextAuthor: string | undefined
+        let nextTitle = ''
+        let nextPages: any[] = []
+
         if (aidOrBvid.toLowerCase().startsWith('av')) { // avxxx
-          aid = parseInt(aidOrBvid.slice(2))
-          pages = await fetch(`https://api.bilibili.com/x/player/pagelist?aid=${aid}`, { credentials: 'include' }).then(async res => await res.json()).then(res => res.data)
-          cid = pages[0].cid
-          ctime = pages[0].ctime
-          author = pages[0].owner?.name
-          title = pages[0].part
-          await fetch(`https://api.bilibili.com/x/player/wbi/v2?aid=${aid}&cid=${cid!}`, { credentials: 'include' }).then(async res => await res.json()).then(res => {
-            chapters = res.data.view_points ?? []
-            subtitles = res.data.subtitle.subtitles
-          })
+          nextAid = parseInt(aidOrBvid.slice(2))
+          nextPages = await fetch(`https://api.bilibili.com/x/player/pagelist?aid=${nextAid}`, { credentials: 'include' }).then(async res => await res.json()).then(res => res.data)
+          cid = nextPages[0].cid
+          nextCtime = nextPages[0].ctime
+          nextAuthor = nextPages[0].owner?.name
+          nextTitle = nextPages[0].part
         } else { // bvxxx
-          await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${aidOrBvid}`, { credentials: 'include' }).then(async res => await res.json()).then(async res => {
-            title = res.data.title
-            aid = res.data.aid
-            cid = res.data.cid
-            ctime = res.data.ctime
-            author = res.data.owner?.name
-            pages = res.data.pages
-          })
-          await fetch(`https://api.bilibili.com/x/player/wbi/v2?aid=${aid!}&cid=${cid!}`, { credentials: 'include' }).then(async res => await res.json()).then(res => {
-            chapters = res.data.view_points ?? []
-            subtitles = res.data.subtitle.subtitles
-          })
+          const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${aidOrBvid}`, { credentials: 'include' }).then(async res => await res.json())
+          nextTitle = viewRes.data.title
+          nextAid = viewRes.data.aid
+          cid = viewRes.data.cid
+          nextCtime = viewRes.data.ctime
+          nextAuthor = viewRes.data.owner?.name
+          nextPages = viewRes.data.pages
         }
 
-        // 筛选chapters里type为2的
-        chapters = chapters.filter(chapter => chapter.type === 2)
-
-        // pagesMap
-        pagesMap = {}
-        pages.forEach(page => {
-          pagesMap[page.page + ''] = page
+        const nextPagesMap: Record<string, any> = {}
+        nextPages.forEach(page => {
+          nextPagesMap[page.page + ''] = page
         })
 
-        debug('refreshVideoInfo: ', aid, cid, pages, subtitles)
+        const urlSearchParams = new URLSearchParams(window.location.search)
+        const p = urlSearchParams.get('p') || '1'
+        const targetCid = nextPagesMap[p]?.cid ?? cid
+
+        const { chapters, subtitles } = await fetchPlayerWbiV2(nextAid!, targetCid!)
+
+        aid = nextAid
+        ctime = nextCtime
+        author = nextAuthor
+        title = nextTitle
+        pages = nextPages
+        pagesMap = nextPagesMap
+
+        debug('refreshVideoInfo: ', aid, targetCid, pages, subtitles)
 
         // send setVideoInfo
-        runtime.injectMessaging.sendApp(!!sidePanel, 'SET_VIDEO_INFO', {
+        await runtime.injectMessaging.sendApp(!!sidePanel, 'SET_VIDEO_INFO', {
           url: location.origin + location.pathname,
           title,
           aid,
@@ -225,43 +285,48 @@ const debug = (...args: any[]) => {
           chapters,
           infos: subtitles,
         })
+
+        lastAidOrBvid = aidOrBvid
+        lastAid = aid
+        lastCid = Number(targetCid)
+      } finally {
+        isRefreshingVideoInfo = false
       }
     }
   }
 
   let lastAid: number | null = null
   let lastCid: number | null = null
-  const refreshSubtitles = () => {
+  let isRefreshingSubtitles = false
+  const refreshSubtitles = async () => {
+    if (document.hidden || isRefreshingSubtitles) return
     if (!sidePanel) {
       const iframe = document.getElementById(IFRAME_ID) as HTMLIFrameElement | undefined
       if (!iframe) return
     }
 
     const urlSearchParams = new URLSearchParams(window.location.search)
-    const p = urlSearchParams.get('p') || 1
+    const p = urlSearchParams.get('p') || '1'
     const page = pagesMap[p]
     if (!page) return
     const cid: number | null = page.cid
 
     if (aid !== lastAid || cid !== lastCid) {
-      debug('refreshSubtitles', aid, cid)
-
-      lastAid = aid
-      lastCid = cid
       if (aid && cid) {
-        fetch(`https://api.bilibili.com/x/player/wbi/v2?aid=${aid}&cid=${cid}`, {
-          credentials: 'include',
-        })
-          .then(async res => await res.json())
-          .then(res => {
-            // remove elements with empty subtitle_url
-            res.data.subtitle.subtitles = res.data.subtitle.subtitles.filter((item: any) => item.subtitle_url)
-            if (res.data.subtitle.subtitles.length > 0) {
-              runtime.injectMessaging.sendApp(!!sidePanel, 'SET_INFOS', {
-                infos: res.data.subtitle.subtitles
-              })
-            }
-          })
+        isRefreshingSubtitles = true
+        try {
+          debug('refreshSubtitles', aid, cid)
+          const { subtitles } = await fetchPlayerWbiV2(aid, cid)
+          if (subtitles.length > 0) {
+            await runtime.injectMessaging.sendApp(!!sidePanel, 'SET_INFOS', {
+              infos: subtitles
+            })
+          }
+          lastAid = aid
+          lastCid = cid
+        } finally {
+          isRefreshingSubtitles = false
+        }
       }
     }
   }
@@ -301,11 +366,23 @@ const debug = (...args: any[]) => {
       }
     },
     GET_SUBTITLE: async (params) => {
-      let url = params.info.subtitle_url
-      if (url.startsWith('http://')) {
-        url = url.replace('http://', 'https://')
+      try {
+        return await fetchSubtitleJson(params.info.subtitle_url)
+      } catch (err) {
+        debug('GET_SUBTITLE failed with cached url, refreshing subtitle_url...', err)
+        const freshSubtitles = await fetchFreshSubtitles()
+        if (freshSubtitles.length === 0) {
+          throw err
+        }
+        const target =
+          freshSubtitles.find((item: any) =>
+            (params.info?.id_str && item.id_str === params.info.id_str) ||
+            (params.info?.id != null && item.id === params.info.id)
+          ) ??
+          freshSubtitles.find((item: any) => params.info?.lan && item.lan === params.info.lan) ??
+          freshSubtitles[0]
+        return await fetchSubtitleJson(target.subtitle_url)
       }
-      return await fetch(url).then(async res => await res.json())
     },
     GET_VIDEO_STATUS: async (params) => {
       const video = getVideoElement()
@@ -391,13 +468,21 @@ const debug = (...args: any[]) => {
   // 初始化injectMessage
   runtime.injectMessaging.init(methods)
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshVideoInfo().catch(console.error)
+      refreshSubtitles().catch(console.error)
+    }
+  })
+
   setInterval(() => {
+    if (document.hidden) return
     if (!sidePanel) {
       const iframe = document.getElementById(IFRAME_ID) as HTMLIFrameElement | undefined
       if (!iframe || iframe.style.display === 'none') return
     }
 
     refreshVideoInfo().catch(console.error)
-    refreshSubtitles()
+    refreshSubtitles().catch(console.error)
   }, 1000)
 })()

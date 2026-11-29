@@ -76,19 +76,27 @@ const useSubtitleService = () => {
   }, [curInfo, dispatch, envData.autoExpand, envReady, fold, infos, envData.sidePanel])
   // 获取
   useEffect(() => {
-    if (curInfo && !curFetched) {
+    let autoExpand = envData.autoExpand
+    if (envData.sidePanel) {
+      autoExpand = true
+    }
+    if (curInfo && !curFetched && (!fold || (envReady && autoExpand))) {
       sendInject(null, 'GET_SUBTITLE', {info: curInfo}).then(data => {
-        data?.body?.forEach((item: TranscriptItem, idx: number) => {
-          item.idx = idx
-        })
-        // dispatch(setCurInfo(data.data.info))
-        dispatch(setCurFetched(true))
-        dispatch(setData(data))
+        if (data?.body) {
+          data.body.forEach((item: TranscriptItem, idx: number) => {
+            item.idx = idx
+          })
+          // dispatch(setCurInfo(data.data.info))
+          dispatch(setCurFetched(true))
+          dispatch(setData(data))
 
-        console.debug('subtitle', data)
+          console.debug('subtitle', data)
+        }
+      }).catch(err => {
+        console.error('GET_SUBTITLE failed:', err)
       })
     }
-  }, [curFetched, curInfo, dispatch, sendInject])
+  }, [curFetched, curInfo, dispatch, envData.autoExpand, envData.sidePanel, envReady, fold, sendInject])
 
   useAsyncEffect(async () => {
     // 初始获取列表
